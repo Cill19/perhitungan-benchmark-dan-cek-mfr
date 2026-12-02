@@ -460,6 +460,127 @@ def create_excel_report_single_sheet(
 
     return output
 
+def create_seasonal_excel_report(
+    result,
+    regular_monthly,
+    seasonal_monthly,
+    regular_detail,
+    seasonal_detail,
+    benchmark_regular,
+    benchmark_seasonal,
+    currency_symbol,
+    monthly_labels,
+    marketplace_labels,
+):
+    """Export the current seasonal split without recalculating the benchmark."""
+    is_thailand = currency_symbol == "฿"
+    currency_format = '"฿ "#,##0.00########' if is_thailand else '"Rp "#,##0'
+    header_fill = PatternFill("solid", fgColor="BDD7EE")
+    average_fill = PatternFill("solid", fgColor="D9EAF7")
+    thin = Border(left=Side(style="thin"), right=Side(style="thin"),
+                  top=Side(style="thin"), bottom=Side(style="thin"))
+    bold = Font(bold=True)
+    wb = Workbook()
+    summary = wb.active
+    summary.title = "Summary"
+
+    # Engines may supply zero-filled columns for marketplaces not uploaded.
+    # Use the actual marketplace detail to determine which columns to export.
+    marketplace_codes = set(result["monthly_marketplace"]["marketplace"])
+    code_to_column = {
+        "SHO": "shopee", "TIK": "tiktok", "TOK": "tokopedia", "LAZ": "lazada",
+        "SHO_TH": "shopee", "TIK_TH": "tiktok", "LAZ_TH": "lazada",
+    }
+    actual_columns = {code_to_column[code] for code in marketplace_codes if code in code_to_column}
+    marketplace_columns = [
+        col for col in monthly_labels
+        if col in actual_columns and col in result["monthly_combined"].columns
+    ]
+    monthly_columns = ["month", *marketplace_columns, "total_gmv"]
+
+    def append_row(ws, values, *, header=False, average=False, money_columns=()):
+        ws.append([None if pd.isna(value) else value for value in values])
+        for cell in ws[ws.max_row]:
+            cell.border = thin
+            if header or average:
+                cell.font = bold
+                cell.fill = header_fill if header else average_fill
+            if cell.column in money_columns and cell.data_type == "n" and cell.value is not None:
+                cell.number_format = currency_format
+
+    def month_names(frame):
+        return pd.to_datetime(frame["month"]).sort_values().dt.strftime("%B %Y").tolist()
+
+    def marketplace_averages(frame):
+        return [
+            float(frame[col].fillna(0).sum() / len(frame)) if len(frame) else None
+            for col in marketplace_columns
+        ]
+
+    regular_averages = marketplace_averages(regular_monthly)
+    seasonal_averages = marketplace_averages(seasonal_monthly)
+    all_months = month_names(result["monthly_combined"])
+    period = f"{all_months[0]} – {all_months[-1]}" if all_months else "-"
+    append_row(summary, ["Metric", "Value"], header=True)
+    for label, value in [
+        ("Negara", "Thailand" if is_thailand else "Indonesia"),
+        ("Mata uang", "THB (฿)" if is_thailand else "IDR (Rp)"),
+        ("Periode keseluruhan", period),
+        ("Benchmark Awal", result["benchmark"]),
+        ("Benchmark Biasa", benchmark_regular),
+        ("Benchmark Seasonal", benchmark_seasonal),
+        ("Jumlah bulan biasa", len(regular_monthly)),
+        ("Jumlah bulan seasonal", len(seasonal_monthly)),
+        ("Daftar bulan biasa", ", ".join(month_names(regular_monthly)) or "-"),
+        ("Daftar bulan seasonal", ", ".join(month_names(seasonal_monthly)) or "-"),
+    ]:
+        append_row(summary, [label, value], money_columns=(2,) if label.startswith("Benchmark") else ())
+    summary.append([None])
+    append_row(summary, ["Marketplace", "Benchmark Biasa", "Benchmark Seasonal"], header=True)
+    for col, regular, seasonal in zip(marketplace_columns, regular_averages, seasonal_averages):
+        append_row(summary, [monthly_labels[col], regular, seasonal], money_columns=(2, 3))
+    append_row(summary, ["Total Benchmark", benchmark_regular, benchmark_seasonal],
+               average=True, money_columns=(2, 3))
+
+    def add_category(prefix, monthly, detail, averages, benchmark):
+        ws = wb.create_sheet(f"{prefix} - Per Bulan")
+        money_columns = range(2, len(monthly_columns) + 1)
+        append_row(ws, [monthly_labels[col] for col in monthly_columns], header=True)
+        for row in monthly.sort_values("month")[monthly_columns].itertuples(index=False, name=None):
+            append_row(ws, [pd.Timestamp(row[0]).strftime("%B %Y"), *row[1:]], money_columns=money_columns)
+        append_row(ws, ["Rata-rata", *averages, benchmark], average=True, money_columns=money_columns)
+
+        ws = wb.create_sheet(f"{prefix} - Detail Marketplace")
+        detail_columns = [col for col in marketplace_labels if col in detail.columns]
+        detail_columns.extend(col for col in detail.columns if col not in detail_columns)
+        append_row(ws, [marketplace_labels.get(col, col) for col in detail_columns], header=True)
+        money_columns = [i for i, col in enumerate(detail_columns, 1)
+                         if col in {"gmv_all", "gmv_ex_cancel", "platform_discount", "seller_rebate", "benchmark_gmv"}]
+        for row in detail.sort_values(["month", "marketplace"], kind="stable")[detail_columns].itertuples(index=False, name=None):
+            values = list(row)
+            values[detail_columns.index("month")] = pd.Timestamp(values[detail_columns.index("month")]).strftime("%B %Y")
+            if is_thailand:
+                i = detail_columns.index("marketplace")
+                values[i] = {"SHO_TH": "SHO", "TIK_TH": "TIK", "LAZ_TH": "LAZ"}.get(values[i], values[i])
+            append_row(ws, values, money_columns=money_columns)
+
+    add_category("Biasa", regular_monthly, regular_detail, regular_averages, benchmark_regular)
+    add_category("Seasonal", seasonal_monthly, seasonal_detail, seasonal_averages, benchmark_seasonal)
+    for ws in wb.worksheets:
+        ws.freeze_panes = "A2"
+        for column in ws.columns:
+            width = max(len(str(cell.value)) if cell.value is not None else 0 for cell in column)
+            ws.column_dimensions[get_column_letter(column[0].column)].width = min(85, max(15, width + 5))
+            for cell in column:
+                if isinstance(cell.value, str) and len(cell.value) > 80:
+                    cell.alignment = Alignment(wrap_text=True, vertical="top")
+                    ws.row_dimensions[cell.row].height = 15 * (len(cell.value) // 75 + 1)
+    output = io.BytesIO()
+    wb.save(output)
+    output.seek(0)
+    return output
+
+
 @st.fragment
 def render_seasonal_benchmark(
     result,
@@ -820,6 +941,27 @@ def render_seasonal_benchmark(
                 f"Benchmark Seasonal = Average {len(seasonal_data)} bulan = "
                 f"{format_currency(benchmark_seasonal)}"
             )
+
+    if not seasonal_data.empty:
+        seasonal_report = create_seasonal_excel_report(
+            result,
+            regular_monthly_detail,
+            seasonal_monthly_detail,
+            regular_marketplace_detail,
+            seasonal_marketplace_detail,
+            benchmark_regular,
+            benchmark_seasonal,
+            currency_symbol,
+            monthly_labels,
+            marketplace_labels,
+        )
+        st.download_button(
+            label="📥 Download Seasonal Benchmark Report (.xlsx)",
+            data=seasonal_report,
+            file_name=f"Seasonal_Benchmark_Report_{'TH' if currency_symbol == '฿' else 'ID'}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            key="seasonal_benchmark_report_download",
+        )
 
 # ============================================================
 # ZIP SAFETY LIMIT
